@@ -4,11 +4,11 @@
 # scripts/start-run.ps1.
 #
 #   pwsh scripts/start-campaign.ps1                    start the run in Claude Code (the latest Opus, medium effort)
-#   pwsh scripts/start-campaign.ps1 -Runner agy        start it in Antigravity on Orchestrator (Carbon)
+#   pwsh scripts/start-campaign.ps1 -Runner agy        start it in Antigravity on Gemini 4 Neon (medium effort)
 #   pwsh scripts/start-campaign.ps1 -InstallShortcut   put "Wobble Claude campaign" and "Wobble Carbon campaign" on the desktop
 #   pwsh scripts/start-campaign.ps1 -DryRun            print what would run or be written, and change nothing
 #   pwsh scripts/start-campaign.ps1 -Model sonnet      start on another model
-#   pwsh scripts/start-campaign.ps1 -Effort high       start the Claude runner at another effort
+#   pwsh scripts/start-campaign.ps1 -Effort high       start the runner at another effort
 #   pwsh scripts/start-campaign.ps1 -TakeOver          take over a held run guard without being asked
 #
 # The goal is a Claude Code /goal, checked after every turn: the plan finished through the process-plan skill, which
@@ -46,7 +46,7 @@ if ($env:CONCLAVE_AUTOMATION -and -not $InstallShortcut) {
 }
 $repo = Split-Path $PSScriptRoot
 $tokenName = 'CLAUDE_CODE_OAUTH_TOKEN'
-if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-pro-orchestrator' } else { 'opus' } }
+if (-not $Model) { $Model = if ($Runner -eq 'agy') { 'gemini-4-neon-medium' } else { 'opus' } }
 $guardFile = Join-Path $repo 'build\claude-campaign-guard.json'
 
 # Each runner's shortcut: its name is also the window title, so the operator can tell the campaigns apart.
@@ -54,7 +54,7 @@ $shortcuts = @(
   @{ Runner = 'claude'; Name = 'Wobble Claude campaign'; Icon = 'wobble-campaign-claude.ico'
      Description = 'Start the Wobble campaign in Claude Code (the latest Opus)' },
   @{ Runner = 'agy'; Name = 'Wobble Carbon campaign'; Icon = 'wobble-campaign-carbon.ico'
-     Description = 'Start the Wobble campaign in Google Antigravity on Orchestrator (Carbon)' }
+     Description = 'Start the Wobble campaign in Google Antigravity on Gemini 4 Neon (medium effort)' }
 )
 $title = ($shortcuts | Where-Object { $_.Runner -eq $Runner }).Name
 
@@ -115,7 +115,8 @@ if ($Goal.Length -gt 4000) { "the goal is $($Goal.Length) characters; Claude Cod
 
 if ($Runner -eq 'agy') {
   $agent = 'agy'
-  $arguments = @("--model=$Model", '--dangerously-skip-permissions', "--prompt-interactive=$Goal")
+  $agyEffort = if ($Model -match '^(gemini-pro-orchestrator|Orchestrator\b)') { @() } else { @("--effort=$Effort") }
+  $arguments = @("--model=$Model") + $agyEffort + @('--dangerously-skip-permissions', "--prompt-interactive=$Goal")
 } else {
   $agent = 'claude'
   $session = [guid]::NewGuid().ToString()
