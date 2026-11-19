@@ -5,7 +5,7 @@
 #
 #   pwsh scripts/start-campaign.ps1                    start the run in Claude Code (the latest Opus, medium effort)
 #   pwsh scripts/start-campaign.ps1 -Runner agy        start it in Antigravity on Gemini 4 Neon (medium effort)
-#   pwsh scripts/start-campaign.ps1 -InstallShortcut   put "Wobble Claude campaign" and "Wobble Carbon campaign" on the desktop
+#   pwsh scripts/start-campaign.ps1 -InstallShortcut   put "Wobble Claude campaign" and "Wobble Gemini campaign" on the desktop
 #   pwsh scripts/start-campaign.ps1 -DryRun            print what would run or be written, and change nothing
 #   pwsh scripts/start-campaign.ps1 -Model sonnet      start on another model
 #   pwsh scripts/start-campaign.ps1 -Effort high       start the runner at another effort
@@ -53,7 +53,7 @@ $guardFile = Join-Path $repo 'build\claude-campaign-guard.json'
 $shortcuts = @(
   @{ Runner = 'claude'; Name = 'Wobble Claude campaign'; Icon = 'wobble-campaign-claude.ico'
      Description = 'Start the Wobble campaign in Claude Code (the latest Opus)' },
-  @{ Runner = 'agy'; Name = 'Wobble Carbon campaign'; Icon = 'wobble-campaign-carbon.ico'
+  @{ Runner = 'agy'; Name = 'Wobble Gemini campaign'; Icon = 'wobble-campaign-carbon.ico'
      Description = 'Start the Wobble campaign in Google Antigravity on Gemini 4 Neon (medium effort)' }
 )
 $title = ($shortcuts | Where-Object { $_.Runner -eq $Runner }).Name
