@@ -26,7 +26,7 @@
     },
     ".agents/skills/create-todo/todo-template.md": {
       "kit": "todo",
-      "sha256": "955b0d182718be0eb23cd46eea9eea65b454c0adfea2175cac827902e535bcdb"
+      "sha256": "1ca9cbd6923420d630dd2c4b2dc9e3108770a9f94c74d45a12807df0feba65a2"
     },
     ".agents/skills/groom-plan/SKILL.md": {
       "kit": "todo",
@@ -46,23 +46,23 @@
     },
     ".agents/skills/process-phase/SKILL.md": {
       "kit": "todo",
-      "sha256": "e19b7eb4a69750673103c2bd8da419ca7c0c9ca2b3c449d4dd0c31f21a29a321"
+      "sha256": "ad8eb7564d50b2a351c6bddfded822e45863cb9e6244d9682831a35b7e60d738"
     },
     ".agents/skills/process-plan/SKILL.md": {
       "kit": "todo",
-      "sha256": "229245d64ed6f2141b228afe0436f3fb1c38486fe9a78b2846df8c95ff734db7"
+      "sha256": "0bf48ad6cf820b819efa088d6e8d80331f34bfe22f94f29b216a82d65ddabc09"
     },
     ".agents/skills/process-todo-file/SKILL.md": {
       "kit": "todo",
-      "sha256": "8e65570ab1a78639e3172b28b545065961444966e7f18f2642a4e276214cb5c2"
+      "sha256": "051945482c367c4392320b336823427cf3cf263b55121d9b445665941bfec251"
     },
     ".agents/skills/process-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "a6f927e3402b3579d73f7bc3eb138f4a1af2d771e4c20797052b715cfe1c457c"
+      "sha256": "06462f9b43d063d6e713379497a6014a411ba19283569f24d3448874fbdb9897"
     },
     ".agents/skills/review-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "2785ace8b5cd0e52c3824b9cb1d775a9186d9b69d90fa609aca47f6ae8a40159"
+      "sha256": "f90756f23bffd8849ddf526816d785547582ce6109617e6874907554c7bc9b44"
     },
     ".claude/agents/code-explorer.md": {
       "kit": "base",
@@ -110,7 +110,7 @@
     },
     ".claude/skills/create-todo/todo-template.md": {
       "kit": "todo",
-      "sha256": "955b0d182718be0eb23cd46eea9eea65b454c0adfea2175cac827902e535bcdb"
+      "sha256": "1ca9cbd6923420d630dd2c4b2dc9e3108770a9f94c74d45a12807df0feba65a2"
     },
     ".claude/skills/groom-plan/SKILL.md": {
       "kit": "todo",
@@ -130,23 +130,23 @@
     },
     ".claude/skills/process-phase/SKILL.md": {
       "kit": "todo",
-      "sha256": "ecfa5ef205b3f0a097b65fcfaca51abefa58d981e1ab8c3b840abfa6b4b3beb7"
+      "sha256": "7994a3baf19be2209a5ebae118fe2ca93063b4d12a2f9447df8bca739d1073b9"
     },
     ".claude/skills/process-plan/SKILL.md": {
       "kit": "todo",
-      "sha256": "0d75a6bef00dca8370255ce632c30818eb2d7bb7e7b8ee329fdaee7034170740"
+      "sha256": "084f7abe4f28e3ca8452e7cfe1402e00a7a18ae53efdb2e4b3c8f4f569d05e09"
     },
     ".claude/skills/process-todo-file/SKILL.md": {
       "kit": "todo",
-      "sha256": "0749aa1193fe595bab41e4a48dea780a448c36f13f0f4a7fc53d5f439d063aff"
+      "sha256": "d4f63dfbccce1c8cf56ab3d0d990965923465db1fbc9f9978d7a8626237d5a17"
     },
     ".claude/skills/process-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "7f00b8789b0d81e1416803a66b007c14fdab64c420e17b0f4d5707c86986f41f"
+      "sha256": "71b3144f3caad96e7c4fdab7cdc096affb78938668d4b591afbfcb370641989e"
     },
     ".claude/skills/review-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "7cce7453794e83116b71e49bba833c0c6b31e4a58e89f0b0a105626c30949f07"
+      "sha256": "dda508e31e5184c025fb0e5e7b37481e92c982be5a524b24baccd58ff1e67ce3"
     },
     ".codex/hooks.json": {
       "kit": "todo",
@@ -186,7 +186,7 @@
     },
     ".codex/skills/create-todo/todo-template.md": {
       "kit": "todo",
-      "sha256": "955b0d182718be0eb23cd46eea9eea65b454c0adfea2175cac827902e535bcdb"
+      "sha256": "1ca9cbd6923420d630dd2c4b2dc9e3108770a9f94c74d45a12807df0feba65a2"
     },
     ".codex/skills/groom-plan/SKILL.md": {
       "kit": "todo",
@@ -218,7 +218,7 @@
     },
     ".codex/skills/process-phase/SKILL.md": {
       "kit": "todo",
-      "sha256": "2a36e6a180debd5b18a8927275cf417454db8902ab9d6b889b9d5395a9437f9c"
+      "sha256": "871844a590cd7b2de7a64a5797111840f01d4064d4fe4b7a5ffd7297fa1ad1e9"
     },
     ".codex/skills/process-phase/agents/openai.yaml": {
       "kit": "todo",
@@ -226,7 +226,7 @@
     },
     ".codex/skills/process-plan/SKILL.md": {
       "kit": "todo",
-      "sha256": "4e71d075dae9e9efe1c250bdeb17a63467713623f94ce751778ae650f73fa9f9"
+      "sha256": "1aa701eba1f97225bc567c82abc3c0c52b896923e26fea23e64d9e32919d669a"
     },
     ".codex/skills/process-plan/agents/openai.yaml": {
       "kit": "todo",
@@ -234,7 +234,7 @@
     },
     ".codex/skills/process-todo-file/SKILL.md": {
       "kit": "todo",
-      "sha256": "3a2d7e03a9952224a692e9d18e3f4e3fa3fe56bb8a9d99290af582d2a21969ae"
+      "sha256": "b046229259cbb7add14e9a7f249acd92de513ce492e652843ba423305a285636"
     },
     ".codex/skills/process-todo-file/agents/openai.yaml": {
       "kit": "todo",
@@ -242,7 +242,7 @@
     },
     ".codex/skills/process-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "39e2201954af4abaa3d9156b5282c28325e06fa4c53d62c884912f1aa0dd53f7"
+      "sha256": "be6ef9a0135cfeaad4773fd5482c4d6f959561655137576f0d8e96d94ad3063e"
     },
     ".codex/skills/process-todo-section/agents/openai.yaml": {
       "kit": "todo",
@@ -250,7 +250,7 @@
     },
     ".codex/skills/review-todo-section/SKILL.md": {
       "kit": "todo",
-      "sha256": "8cc4c703adf9b00e60a484c443a711230a6f115642856a46acceb615fd93bade"
+      "sha256": "ff6af0a2241c9629aca82db8d146f852525ab4b43d57184cc44c1ff3f99e43c5"
     },
     ".codex/skills/review-todo-section/agents/openai.yaml": {
       "kit": "todo",
@@ -271,6 +271,10 @@
     ".conclave/reviewers.toml": {
       "kit": "reviewer",
       "sha256": "0e5517a925991ffe7a9b11f56a9484319b912b2d126b79ece79b4d3184a2825f"
+    },
+    ".github/workflows/pre-commit-commits.yml": {
+      "kit": "todo",
+      "sha256": "a4b5bf5f6177f56a8637796d39f09b05c30568c4c87220c9b7adf258a6b9bebc"
     },
     "AGENTS.md": {
       "kit": "base",
@@ -318,7 +322,7 @@
     },
     "scripts/campaign_guard.py": {
       "kit": "todo",
-      "sha256": "ed4754a9a9ea89322756bcb05a6f12a4367449689fab9ffa1625ca71767493b4"
+      "sha256": "30b746f92c7623deed719cde04d12aaf34be24ba12cb93202046138de8c19fc0"
     },
     "scripts/ci_status.py": {
       "kit": "todo",
@@ -338,11 +342,11 @@
     },
     "scripts/hooks/pre-commit": {
       "kit": "todo",
-      "sha256": "48eb44db5ddae84cd825328681ea6303223fa73d8204cb94e040b779831400f2"
+      "sha256": "9cee5587ab6780caa65bea777b11143d8d60f4767613b6ce54de1989703176cc"
     },
     "scripts/lib/todo_graph.py": {
       "kit": "todo",
-      "sha256": "393eca15342de6ac6d78e316141994727b568710687432e2ddbcfc5728c4eb91"
+      "sha256": "62aa190a199c54b4c1f15fcd92580eb7123e616f77f1133458a7cb4be7e31078"
     },
     "scripts/merge_prs.py": {
       "kit": "todo",
@@ -386,7 +390,7 @@
     },
     "scripts/todo-graph.py": {
       "kit": "todo",
-      "sha256": "d8c5145ca0dcf1a0ed7e2254467e2027938061c6310d9db78b8ebfb2bb860e5b"
+      "sha256": "74dd1f380e5080a10210da63f1afc1f095f07159fbc9b2a9bcdf35dd60f975a7"
     },
     "scripts/verify-agent-tiers.mjs": {
       "kit": "base",
@@ -394,7 +398,7 @@
     },
     "todo/README.md": {
       "kit": "todo",
-      "sha256": "83c185984eee91d7c73fde26d10cefbf127ff5e47e64ccb460b79244a19c1b06"
+      "sha256": "bff72c17866ea2f8f7e04ecc9faa75663552f686de9cb8ea2268cf39fbe7dca7"
     },
     "todo/TODO-00-INDEX.md": {
       "kit": "todo",
@@ -410,7 +414,7 @@
     },
     "todo/templates/TODO-template.md": {
       "kit": "todo",
-      "sha256": "955b0d182718be0eb23cd46eea9eea65b454c0adfea2175cac827902e535bcdb"
+      "sha256": "1ca9cbd6923420d630dd2c4b2dc9e3108770a9f94c74d45a12807df0feba65a2"
     }
   },
   "kits": {
@@ -439,7 +443,7 @@
         "codex"
       ],
       "host": null,
-      "sdk_commit": "98d0bef81814235193350645895773f5a2052909"
+      "sdk_commit": "b48bcf4020a055916d95de9aa395158c2d56a28a"
     }
   },
   "schema_version": 1
