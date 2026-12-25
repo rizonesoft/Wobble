@@ -392,6 +392,11 @@ class ThreePass(Cases):
         self.assertTrue(review_pin.blocks(schedule, None))
         only_p1 = load(THREE_PASS.replace('blocking = ["P1", "P2"]', 'blocking = ["P1"]'))["schedule"]
         self.assertFalse(review_pin.blocks(only_p1, "P2"))
+        # Historical pins with non-contiguous blocking levels stay valid so replay and census never break.
+        p1_p3 = load(THREE_PASS.replace('blocking = ["P1", "P2"]', 'blocking = ["P1", "P3"]'))["schedule"]
+        self.assertTrue(review_pin.blocks(p1_p3, "P1"))
+        self.assertFalse(review_pin.blocks(p1_p3, "P2"))
+        self.assertTrue(review_pin.blocks(p1_p3, "P3"))
         for bad in ('blocking = ["P2", "P3"]', 'blocking = ["P1", "P4"]', 'blocking = ["P1", "P1"]',
                     'blocking = "P1"', "blocking = []", "blocking = [1]"):
             with self.subTest(bad=bad):
@@ -851,10 +856,48 @@ class CommandLine(unittest.TestCase):
                 text = THREE_PASS.replace("pass_cap = 45", f"pass_cap = 45\nrecurrence_cap = {value}")
                 done = self.run_cli(text, "--caps")
                 if ok:
-                    self.assertEqual(done.stdout, f"pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap {value}\n")
+                    self.assertEqual(done.stdout, f"pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap {value}\nreplan_cap none\n")
                 else:
                     self.assertEqual(done.returncode, 2)
                     self.assertIn("recurrence_cap needs a whole number of passes from 2 to pass_cap", done.stderr)
+
+    def test_replan_cap_is_checked_and_printed(self):
+        for value, ok in (("1", True), ("2", True), ("999", True), ("0", False), ("-1", False), ("1000", False),
+                          ("1.5", False), ('"2"', False), ("true", False)):
+            with self.subTest(value=value):
+                text = THREE_PASS.replace("pass_cap = 45", f"pass_cap = 45\nreplan_cap = {value}")
+                done = self.run_cli(text, "--caps")
+                all_check = self.run_cli(text, "--check", "--all")
+                if ok:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(
+                        done.stdout,
+                        f"pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap none\nreplan_cap {value}\n",
+                    )
+                    self.assertEqual(all_check.returncode, 0, all_check.stderr)
+                    self.assertEqual(all_check.stdout.strip(), "ok")
+                else:
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("replan_cap needs a whole number of replans from 1 to 999", done.stderr)
+                    self.assertEqual(all_check.returncode, 2)
+                    self.assertIn("replan_cap needs a whole number of replans from 1 to 999", all_check.stderr)
+        schedule = tomllib.loads(THREE_PASS)["schedule"]
+        self.assertIsNone(review_pin.replan_cap(schedule))
+        self.assertEqual(review_pin.replan_cap({**schedule, "replan_cap": 2}), 2)
+
+    def test_finding_classes_is_a_boolean_and_off_when_absent(self):
+        for value, ok in (("true", True), ("false", True), ("1", False), ('"yes"', False)):
+            with self.subTest(value):
+                text = THREE_PASS.replace("pass_cap = 45", f"pass_cap = 45\nfinding_classes = {value}")
+                done = self.run_cli(text, "--check")
+                if ok:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                else:
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("finding_classes needs true or false", done.stderr)
+        schedule = tomllib.loads(THREE_PASS)["schedule"]
+        self.assertFalse(review_pin.finding_classes(schedule))
+        self.assertTrue(review_pin.finding_classes({**schedule, "finding_classes": True}))
 
     def test_a_recurrence_count_holds_only_as_far_as_its_marks_cite(self):
         schedule = {"recurrence_cap": 3, "blocking": ["P1", "P2"]}
@@ -876,8 +919,8 @@ class CommandLine(unittest.TestCase):
                 self.assertIsNone(review_pin.recurrence_stalled(schedule, chain(review)))
         self.assertIsNone(review_pin.recurrence_stalled({}, chain(cited)))
     def test_caps_prints_the_configured_caps(self):
-        self.assertEqual(self.run_cli(THREE_PASS, "--caps").stdout, "pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap none\n")
-        self.assertEqual(self.run_cli(EARLIER_THREE_PASS, "--caps").stdout, "pass_cap 33\nat_cap ship\nno_progress_cap none\nrecurrence_cap none\n")
+        self.assertEqual(self.run_cli(THREE_PASS, "--caps").stdout, "pass_cap 45\nat_cap ship\nno_progress_cap 3\nrecurrence_cap none\nreplan_cap none\n")
+        self.assertEqual(self.run_cli(EARLIER_THREE_PASS, "--caps").stdout, "pass_cap 33\nat_cap ship\nno_progress_cap none\nrecurrence_cap none\nreplan_cap none\n")
         rotation = self.run_cli(ROTATION, "--caps")
         self.assertEqual(rotation.returncode, 2)
         self.assertIn("three-pass", rotation.stderr)
@@ -906,6 +949,80 @@ class CommandLine(unittest.TestCase):
             self.assertIn(needle, rubric, needle)
         self.assertNotIn("\u2014", rubric)
         self.assertNotIn("\u2013", rubric)
+
+    def test_threat_model_pin_key_and_rubric_gating(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.threat_model(base))
+        self.assertEqual(review_pin.severity_rubric(base), review_pin.SEVERITY_RUBRIC)
+        enabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nthreat_model = true').encode("utf-8"))["schedule"]
+        self.assertTrue(review_pin.threat_model(enabled))
+        rubric = review_pin.severity_rubric(enabled)
+        for needle in (
+            "at plan review, grade the adequacy",
+            "never excused as `P3` by the proposed model itself",
+            "outside the section's accepted threat model is `P3`",
+            "tagged `(out-of-model)`, and filed as its own section",
+            "hostile input from outside the project stays in every model and cannot be excluded",
+        ):
+            self.assertIn(needle, rubric, needle)
+        self.assertNotIn("\u2014", rubric)
+        self.assertNotIn("\u2013", rubric)
+        disabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nthreat_model = false').encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.threat_model(disabled))
+        for bad in ('"yes"', "1"):
+            with self.assertRaises(review_pin.Refused) as ctx:
+                review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\nthreat_model = {bad}').encode("utf-8"))
+            self.assertIn("threat_model needs true or false", str(ctx.exception))
+
+    def test_plan_self_check_pin_key(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.plan_self_check(base))
+        enabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nplan_self_check = true').encode("utf-8"))["schedule"]
+        self.assertTrue(review_pin.plan_self_check(enabled))
+        disabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\nplan_self_check = false').encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.plan_self_check(disabled))
+        for bad in ('"yes"', "1"):
+            bad_pin = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\nplan_self_check = {bad}').encode("utf-8")
+            with self.assertRaises(review_pin.Refused) as ctx:
+                review_pin.load_pin(data=bad_pin)
+            self.assertIn("plan_self_check needs true or false", str(ctx.exception))
+            self.assertTrue(any("plan_self_check needs true or false" in f for f in review_pin.faults(data=bad_pin)))
+
+    def test_done_when_check_pin_key(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.done_when_check(base))
+        enabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\ndone_when_check = true').encode("utf-8"))["schedule"]
+        self.assertTrue(review_pin.done_when_check(enabled))
+        disabled = review_pin.load_pin(data=THREE_PASS.replace('policy = "three-pass"', 'policy = "three-pass"\ndone_when_check = false').encode("utf-8"))["schedule"]
+        self.assertFalse(review_pin.done_when_check(disabled))
+        for bad in ('"yes"', "1"):
+            bad_pin = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\ndone_when_check = {bad}').encode("utf-8")
+            with self.assertRaises(review_pin.Refused) as ctx:
+                review_pin.load_pin(data=bad_pin)
+            self.assertIn("done_when_check needs true or false", str(ctx.exception))
+            self.assertTrue(any("done_when_check needs true or false" in f for f in review_pin.faults(data=bad_pin)))
+
+    def test_audit_rate_pin_key_bounds_and_rejections(self):
+        base = review_pin.load_pin(data=THREE_PASS.encode("utf-8"))["schedule"]
+        self.assertEqual(review_pin.audit_rate(base), 0.0)
+        for raw, expected in (("0", 0.0), ("0.0", 0.0), ("0.1", 0.1), ("1", 1.0), ("1.0", 1.0)):
+            with self.subTest(valid=raw):
+                text = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\naudit_rate = {raw}')
+                sched = review_pin.load_pin(data=text.encode("utf-8"))["schedule"]
+                self.assertEqual(review_pin.audit_rate(sched), expected)
+                done = self.run_cli(text, "--check")
+                self.assertEqual(done.returncode, 0, done.stderr)
+        for bad in ("1.5", "-0.1", '"0.1"', "true", "false", "nan", "inf", "-inf", "9" * 310):
+            with self.subTest(invalid=bad):
+                text = THREE_PASS.replace('policy = "three-pass"', f'policy = "three-pass"\naudit_rate = {bad}')
+                with self.assertRaises(review_pin.Refused) as ctx:
+                    review_pin.load_pin(data=text.encode("utf-8"))
+                self.assertIn("audit_rate needs a finite number from 0 to 1", str(ctx.exception))
+                self.assertTrue(any("audit_rate needs a finite number from 0 to 1" in f
+                                    for f in review_pin.faults(data=text.encode("utf-8"))))
+                done = self.run_cli(text, "--check")
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("audit_rate needs a finite number from 0 to 1", done.stderr)
 
 
 if __name__ == "__main__":
