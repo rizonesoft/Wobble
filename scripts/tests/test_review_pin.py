@@ -543,6 +543,17 @@ class ThreePass(Cases):
         bare = review_pin.lens_block({"position": None, "effort": None, "lenses": ["plan"], "escalated": False})
         self.assertIn("This pass has these lenses.", bare)
 
+    def test_the_excellence_lens_owes_the_competitor_it_compared_with(self):
+        # 2026-12-24: 748 completion reviews, 172 with a competitor named, because no lens asked and the block says "only".
+        lenses = ["record", "excellence"]
+        reply = "LENS record: clean\nLENS excellence: clean\nHIGHEST: none\nCOMPLETION: complete"
+        self.assertEqual(review_pin.missing_lens_verdicts(lenses, reply), ["excellence"])
+        for line in ("COMPETITOR:", "**COMPETITOR:**", "`COMPETITOR:`", "COMPETITOR: none", "`COMPETITOR: none.`"):
+            self.assertEqual(review_pin.missing_lens_verdicts(lenses, f"{line}\n{reply}"), ["excellence"], line)
+        for line in ("COMPETITOR: Good Sudoku 1.9", "`COMPETITOR: none, a build rule`", "**COMPETITOR:** Adobe Fonts",
+                     "  COMPETITOR: Nonesuch 2"):
+            self.assertEqual(review_pin.missing_lens_verdicts(lenses, f"{line}\n{reply}"), [], line)
+
     def test_a_reply_owes_one_verdict_line_per_lens(self):
         lenses = ["adversarial", "integration", "quality"]
         reply = "1. P2 a.py:3 breaks\nLENS adversarial: findings\n`LENS integration: clean`\n  LENS quality: clean  \n" \
@@ -1023,6 +1034,117 @@ class CommandLine(unittest.TestCase):
                 done = self.run_cli(text, "--check")
                 self.assertEqual(done.returncode, 2)
                 self.assertIn("audit_rate needs a finite number from 0 to 1", done.stderr)
+
+
+class Fallback(Cases):
+    SOUND = '\n[fallback]\ncli = "agy"\nmodel = "gemini-4-neon-high"\n'
+
+    def test_a_sound_fallback_loads_without_faults(self):
+        for base in (HEAD, ROTATION, THREE_PASS):
+            text = base + self.SOUND
+            self.assertEqual(load(text)["fallback"], {"cli": "agy", "model": "gemini-4-neon-high"})
+            self.assertEqual(review_pin.faults(data=text.encode("utf-8")), [])
+
+    def test_a_bad_cli_or_model_refuses_and_faults_reports_it(self):
+        for old, new, needle in (('cli = "agy"', 'cli = "bash"', "reviewer 'fallback' needs cli"),
+                                 ('"gemini-4-neon-high"', "123", "reviewer 'fallback' has a malformed model")):
+            with self.subTest(needle=needle):
+                text = HEAD + self.SOUND.replace(old, new)
+                self.refuses(text, needle)
+                (found,) = review_pin.faults(data=text.encode("utf-8"))
+                self.assertIn(needle, found)
+
+    def test_a_fallback_that_cannot_run_the_scheduled_efforts_refuses(self):
+        # The stamp holds every pass to the scheduled effort, so such a stand-in's review could never close a section.
+        orchestrator = THREE_PASS + self.SOUND.replace("gemini-4-neon-high", "gemini-pro-orchestrator")
+        self.refuses(orchestrator, "reviewer 'fallback'", "manages its own effort")
+        self.assertIn("manages its own effort", " ".join(review_pin.faults(data=orchestrator.encode("utf-8"))))
+        # A schedule at `max` (a Claude reviewer takes it) with a Codex stand-in that does not.
+        claude = THREE_PASS.replace('cli = "codex"\nmodel = "gpt-6.2-astra"', 'cli = "claude"\nmodel = "claude-opus-5-5"') \
+            .replace('claude = ["astra"]', 'codex = ["astra"]') \
+            .replace('[schedule.completion]\neffort = "medium"', '[schedule.completion]\neffort = "max"')
+        load(claude)
+        codex = claude + '\n[fallback]\ncli = "codex"\nmodel = "gpt-6.2-astra"\n'
+        self.refuses(codex, "[fallback]", "max")
+        self.assertIn("max", " ".join(review_pin.faults(data=codex.encode("utf-8"))))
+
+
+class SameFamily(Cases):
+    """`same_family = ["codex"]`: Codex may review a Codex runner's work; no other writer may opt in."""
+    CODEX = THREE_PASS.replace("schema_version = 1\n", 'schema_version = 1\nsame_family = ["codex"]\n', 1) \
+        .replace('claude = ["astra"]\n', 'claude = ["astra"]\ncodex = ["astra"]\n', 1)
+
+    def test_a_codex_writer_routes_to_a_codex_reviewer_with_the_opt_in(self):
+        self.assertEqual(load(self.CODEX)["routes"]["codex"], ["astra"])
+        self.assertEqual(review_pin.faults(data=self.CODEX.encode("utf-8")), [])
+
+    def test_without_the_opt_in_a_codex_route_to_codex_is_refused(self):
+        self.refuses(self.CODEX.replace('same_family = ["codex"]\n', ""), "route 'codex' names astra",
+                     'same_family = ["codex"]')
+
+    def test_no_writer_but_codex_may_be_named(self):
+        for bad in ('["claude"]', '["agy"]', '["codex", "codex"]', "[]", '"codex"', '["codex", "claude"]'):
+            with self.subTest(same_family=bad):
+                text = self.CODEX.replace('same_family = ["codex"]', f"same_family = {bad}")
+                self.refuses(text, "same_family may only list codex")
+                self.assertIn("same_family may only list codex, once: no other writer is reviewed by its own family",
+                              review_pin.faults(data=text.encode("utf-8")))
+
+    def test_the_opt_in_does_not_let_another_writer_review_itself(self):
+        text = self.CODEX.replace("[reviewers.astra]", '[reviewers.opus]\ncli = "claude"\nmodel = "claude-opus-5-5"\n'
+                                  'effort = "high"\n\n[reviewers.astra]', 1) \
+            .replace('claude = ["astra"]\n', 'claude = ["opus"]\n', 1)
+        self.refuses(text, "route 'claude' names opus, of the writer's own family")
+
+    def test_only_codex_reviewing_codex_counts_as_a_same_family_review(self):
+        count = review_pin.counts_as_review
+        self.assertTrue(count("codex", "codex", ["codex"]))
+        self.assertFalse(count("codex", "codex", ()))
+        self.assertTrue(count("claude", "codex", ()))
+        self.assertTrue(count("codex", "agy", ()))
+        for writer, cli in (("claude", "claude"), ("agy", "agy"), ("gemini", "agy"), ("codex", None),
+                            (None, "codex"), ("codex", "other")):
+            with self.subTest(writer=writer, cli=cli):
+                self.assertFalse(count(writer, cli, ["codex", "claude", "agy", "gemini"]))
+
+    def test_a_codex_self_review_counts_only_while_the_project_pin_opts_in(self):
+        entry = {"reviewer": "astra", "writer": "codex", "cli": "codex", "review": "ok\nOVERALL: approve"}
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = Path(tmp) / "reviewers.toml"
+            saved = review_pin.PIN
+            review_pin.PIN = pin
+            try:
+                self.assertFalse(review_pin.returned_review(entry), "no pin: no opt-in")
+                pin.write_text(self.CODEX, encoding="utf-8")
+                self.assertTrue(review_pin.returned_review(entry))
+                self.assertFalse(review_pin.returned_review({**entry, "writer": "claude", "cli": "claude"}))
+                # A pin that only routes Claude (the rotation replay the opt-in must govern) counts no self-review.
+                pin.write_text(ROTATION + "\n", encoding="utf-8")
+                self.assertFalse(review_pin.returned_review(entry))
+                self.assertEqual(review_pin.scheduled(load(ROTATION)["schedule"], "round", [entry], True),
+                                 review_pin.scheduled(load(ROTATION)["schedule"], "round", [], True))
+            finally:
+                review_pin.PIN = saved
+
+    def test_the_governing_pin_wins_over_the_working_tree_in_both_directions(self):
+        entry = {"reviewer": "astra", "writer": "codex", "cli": "codex", "review": "ok\nOVERALL: approve"}
+        with tempfile.TemporaryDirectory() as tmp:
+            pin = Path(tmp) / "reviewers.toml"
+            saved = review_pin.PIN
+            review_pin.PIN = pin
+            try:
+                pin.write_text(self.CODEX, encoding="utf-8")  # the working tree opts in ...
+                with review_pin.governed_by(()):  # ... but the section ran under a pin that did not
+                    self.assertFalse(review_pin.returned_review(entry))
+                pin.write_text(ROTATION + "\n", encoding="utf-8")  # the working tree dropped the opt-in ...
+                with review_pin.governed_by(["codex"]):  # ... after the section ran under one that had it
+                    self.assertTrue(review_pin.returned_review(entry))
+                    with review_pin.governed_by(()):
+                        self.assertFalse(review_pin.returned_review(entry), "the innermost governing pin wins")
+                    self.assertTrue(review_pin.returned_review(entry))
+                self.assertFalse(review_pin.returned_review(entry))
+            finally:
+                review_pin.PIN = saved
 
 
 if __name__ == "__main__":

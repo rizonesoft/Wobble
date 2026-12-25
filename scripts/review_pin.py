@@ -14,7 +14,9 @@ beyond the pin's conventional place beside this file's folder, so a project can 
 
 The pin (`schema_version = 1`) holds `[reviewers.<name>]` (`cli`, `model`, optional `effort`), `[routes]` (one reviewer
 per writer, never of the writer's own model family; the writers are `claude`, `codex` and `agy`, with `gemini` as
-another name for `agy`) and an optional `[schedule]` in one of two shapes.
+another name for `agy`), an optional top-level `same_family = ["codex"]` (written before the first table) that lets a
+Codex reviewer review a Codex runner's work, the one writer allowed its own family, and an optional `[schedule]` in
+one of two shapes.
 
 Rotation (no `policy` key): `plan`, `completion`, `rounds`, `rotation`, `escalation` and `severity_stop_after`. Fixed
 rounds, then one lens per round in rotation, until a round has no P1 or P2 finding.
@@ -47,6 +49,7 @@ without one passes no effort to the reviewer's CLI, whose own configuration then
 reviewer's `effort` does, or the CLI's configuration when it has none. Standard library only.
 """
 import argparse
+import contextlib
 import math
 from pathlib import Path
 import re
@@ -59,9 +62,64 @@ PIN = Path(__file__).resolve().parents[1] / ".conclave" / "reviewers.toml"
 WRITERS = ("claude", "codex", "agy", "gemini")
 ALIASES = {"agy": "gemini", "gemini": "agy"}
 CLIS = ("codex", "agy", "claude")
-# A reviewer is never of the writer's own model family: its CLI names the family, and so does the writer.
+# A reviewer is not of the writer's own model family: its CLI names the family, and so does the writer.
 FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic"}
 WRITER_FAMILY = {"claude": "anthropic", "codex": "openai", "agy": "google", "gemini": "google"}
+# The one exception: a pin's `same_family = ["codex"]` lets Codex review a Codex runner's work, so a campaign can run
+# on Codex alone. Only Codex may be named there; every other writer is always reviewed by another family.
+SAME_FAMILY_WRITERS = ("codex",)
+
+
+_SAME_FAMILY = {}  # (path, mtime_ns, size) -> the pin's same_family, so a predicate called per entry reads it once
+
+
+def pin_same_family(path=None):
+    """The writers the project's pin at `path` (default PIN) lets its own family review (`same_family`), or () when the pin is
+    missing, does not load or does not opt in: without a loadable opt-in no same-family review counts."""
+    path = PIN if path is None else path
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return ()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if key not in _SAME_FAMILY:
+        try:
+            _SAME_FAMILY[key] = tuple(load_pin(path).get("same_family", ()))
+        except Refused:
+            _SAME_FAMILY[key] = ()
+    return _SAME_FAMILY[key]
+
+
+_GOVERNING = []  # the `same_family` of the pins `governed_by` has put in force, innermost last
+
+
+@contextlib.contextmanager
+def governed_by(same_family):
+    """Hold every family check inside the block to `same_family`, the opt-in of the pin that governs the reviews being
+    replayed (the todo kit's stamp passes the pin committed at the section's `schedule_sha`), not the working tree's."""
+    _GOVERNING.append(tuple(same_family))
+    try:
+        yield
+    finally:
+        _GOVERNING.pop()
+
+
+def counts_as_review(writer, cli, same_family=None):
+    """A reviewer through `cli` may review `writer`'s work: a reviewer of another known family, or Codex reviewing
+    Codex when the governing pin opts in with `same_family = ["codex"]` (given; else the pin `governed_by` put in
+    force; else the project's pin at PIN).
+    The one family check the dispatcher, the census and the todo kit's stamp share, so the pin, the schedule and the
+    receipt agree on what a review is."""
+    family = FAMILY.get(cli)
+    if writer not in WRITER_FAMILY or family is None:
+        return False
+    if family != WRITER_FAMILY[writer]:
+        return True
+    if writer not in SAME_FAMILY_WRITERS or cli != writer:
+        return False
+    if same_family is None:
+        same_family = _GOVERNING[-1] if _GOVERNING else pin_same_family()
+    return writer in same_family
 # Valid `--effort` values per CLI; Antigravity Orchestrator models reject `--effort` separately in `check_reviewer_effort` and `check_agy_effort`.
 EFFORTS = {
     "codex": ("low", "medium", "high", "xhigh"),
@@ -71,6 +129,7 @@ EFFORTS = {
 MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 THREE_PASS = "three-pass"
+FALLBACK = "fallback"  # the name a findings file gives the reviewer that stood in
 # The passes of a three-pass section, in the order they run.
 SECTION_KINDS = ("plan", "round", "completion", "reconciliation")
 SEVERITIES = ("P1", "P2", "P3")
@@ -116,7 +175,7 @@ def check_shape(pin):
     # `type(...) is int`: TOML true is Python True (an int subclass) and 1.0 == 1, so `!= 1` alone let both load.
     # The optional [schedule] is checked separately; this refusal text is part of the --check-pin contract.
     if not {"schema_version", "reviewers", "routes"} <= set(pin) <= {"schema_version", "reviewers", "routes",
-                                                                     "schedule"} \
+                                                                     "schedule", "same_family", "fallback"} \
             or type(pin["schema_version"]) is not int or pin["schema_version"] != 1:
         raise Refused("the reviewer pin needs exactly schema_version = 1, [reviewers.*] and [routes]")
 
@@ -180,6 +239,20 @@ def check_reviewer(name, entry):
     check_reviewer_family(name, entry)
 
 
+def check_fallback(entry):
+    """The one reviewer that stands in when a writer's own returned no review ([fallback]; owner, 2026-12-25)."""
+    check_reviewer(FALLBACK, entry)
+
+
+def check_fallback_efforts(entry, schedule):
+    """A stand-in runs each pass at the scheduled effort and the stamp holds the pass to it, so it must take them all."""
+    if entry["cli"] == "agy":
+        check_agy_effort(FALLBACK, entry["model"], schedule)
+    for effort in schedule_efforts(schedule):
+        if effort not in EFFORTS[entry["cli"]]:
+            raise Refused(f"[fallback] runs through {entry['cli']}, which takes no effort = {effort} the schedule has")
+
+
 def check_writers(routes):
     if not isinstance(routes, dict) or set(routes) - set(WRITERS):
         raise Refused(f"[routes] may only name the writers {', '.join(WRITERS)}")
@@ -188,14 +261,26 @@ def check_writers(routes):
         raise Refused(f"[routes] names both {' and '.join(doubled)}, which are one writer; keep one of them")
 
 
-def check_route(writer, chain, reviewers):
+def check_same_family(same_family):
+    """The optional `same_family` list: the writers whose own family may review them. Only `codex` may be named."""
+    if not isinstance(same_family, list) or not same_family \
+            or not all(isinstance(w, str) and w in SAME_FAMILY_WRITERS for w in same_family) \
+            or len(set(same_family)) != len(same_family):
+        raise Refused(f"same_family may only list {', '.join(SAME_FAMILY_WRITERS)}, once: "
+                      f"no other writer is reviewed by its own family")
+
+
+def check_route(writer, chain, reviewers, same_family=()):
     if not isinstance(chain, list) or len(chain) != 1 or not isinstance(chain[0], str):
         raise Refused(f"route {writer!r} must list exactly one reviewer")
     if chain[0] not in reviewers:
         raise Refused(f"route {writer!r} must list a defined reviewer")
-    if FAMILY[reviewers[chain[0]]["cli"]] == WRITER_FAMILY[writer]:
+    cli = reviewers[chain[0]]["cli"]
+    if FAMILY[cli] == WRITER_FAMILY[writer] and not counts_as_review(writer, cli, same_family):
         raise Refused(f"route {writer!r} names {chain[0]}, of the writer's own family; "
-                      f"a review comes from a different family")
+                      f"a review comes from a different family"
+                      + (" (only a Codex writer may opt in, with same_family = [\"codex\"])"
+                         if writer in SAME_FAMILY_WRITERS else ""))
 
 
 def load_pin(path=PIN, data=None):
@@ -208,16 +293,23 @@ def load_pin(path=PIN, data=None):
     check_reviewers_table(reviewers)
     for name, entry in reviewers.items():
         check_reviewer(name, entry)
+    same_family = pin.get("same_family", [])
+    if "same_family" in pin:
+        check_same_family(same_family)
     routes = pin["routes"]
     check_writers(routes)
     for writer, chain in routes.items():
-        check_route(writer, chain, reviewers)
+        check_route(writer, chain, reviewers, same_family)
+    if "fallback" in pin:
+        check_fallback(pin["fallback"])
     if "schedule" in pin:
         routed = list(dict.fromkeys(chain[0] for chain in routes.values()))
         check_schedule(pin["schedule"], {reviewers[name]["cli"] for name in routed})
         for name in routed:
             if reviewers[name]["cli"] == "agy":
                 check_agy_effort(name, reviewers[name]["model"], pin["schedule"])
+        if "fallback" in pin:
+            check_fallback_efforts(pin["fallback"], pin["schedule"])
     return pin
 
 
@@ -274,6 +366,10 @@ def faults(path=PIN, data=None):
                 sound_fields.append(holds(check_reviewer_family, name, entry))
             if all(sound_fields):
                 good[name] = entry
+    same_family = pin.get("same_family", [])
+    if "same_family" in pin and not holds(check_same_family, same_family):
+        same_family = []
+    stand_in = pin["fallback"] if "fallback" in pin and holds(check_fallback, pin["fallback"]) else None
     routes = pin.get("routes")
     routed = []
     if "routes" in pin and holds(check_writers, routes):
@@ -281,7 +377,7 @@ def faults(path=PIN, data=None):
             named = chain[0] if isinstance(chain, list) and len(chain) == 1 and isinstance(chain[0], str) else None
             if named is not None and isinstance(reviewers, dict) and named in reviewers and named not in good:
                 continue  # its reviewer's own entry is already reported
-            if holds(check_route, writer, chain, good) and named not in routed:
+            if holds(check_route, writer, chain, good, same_family) and named not in routed:
                 routed.append(named)
     if "schedule" not in pin:
         return found
@@ -311,6 +407,8 @@ def faults(path=PIN, data=None):
             for name in routed:
                 if good[name]["cli"] == "agy":
                     holds(check_agy_effort, name, good[name]["model"], schedule)
+            if stand_in:
+                holds(check_fallback_efforts, stand_in, schedule)
         return found
     if schedule["policy"] != THREE_PASS or not holds(check_three_pass_keys, schedule):
         if schedule["policy"] != THREE_PASS:
@@ -401,6 +499,8 @@ def faults(path=PIN, data=None):
         for name in routed:
             if good[name]["cli"] == "agy":
                 into(late, check_agy_effort, name, good[name]["model"], schedule)
+        if stand_in:
+            into(late, check_fallback_efforts, stand_in, schedule)
     return found + [message for key in schedule for message in per[key]] + late
 
 
@@ -408,6 +508,13 @@ def route_for(pin, writer):
     """The one reviewer name the pin routes `writer` to, under that name or its alias, or None."""
     chain = pin["routes"].get(writer) or pin["routes"].get(ALIASES.get(writer))
     return chain[0] if chain else None
+
+
+def fallback_for(pin, writer):
+    """The entry that reviews `writer`'s work when its own reviewer returned none, or None: no [fallback] in the pin, or
+    one of the writer's own model family."""
+    entry = pin.get("fallback")
+    return entry if entry and counts_as_review(writer, entry["cli"], pin.get("same_family", ())) else None
 
 
 def _one_of(value, allowed):
@@ -421,7 +528,8 @@ def _one_of(value, allowed):
 LENSES = {
     "plan": "Will this section, built exactly as written, produce a 100% complete feature? Name every missing "
             "control, state, setting consumer, error or refusal path, undo or reverse path, Ctrl+K reach, persistence "
-            "read-back and test, and every `Done when:` that cannot fail.",
+            "read-back and test, and every `Done when:` that cannot fail. Then name the strongest product a user could "
+            "pick for this job instead, and what the section must add inside its own surface to beat it.",
     "plan-delivery": "Did the build deliver every checklist item and `Done when:` of the section, with nothing "
                      "partial, stubbed or quietly narrowed?",
     "adversarial": "How does this fail on hostile input, races, aborts, cancellation, automation or links?",
@@ -440,7 +548,18 @@ LENSES = {
     "optimization": "Where does it waste time, memory, allocations, I/O or redraws on the paths users hit, and what "
                     "measured target does it miss?",
     "record": "Does the evidence match what ran, with owned deferrals and an earned flip of every item?",
+    "excellence": "Does the result do its job better than the strongest product a user could pick instead? Write one line "
+                  "`COMPETITOR: <product and version>`: a real product or the best-known project of its kind, never the "
+                  "approved design, a reference picture, a library or an earlier version of this one. Compare speed, steps, "
+                  "defaults, error recovery, accessibility and polish, from what the candidate shows and what you know of "
+                  "the product, and say which you could not judge. Number each way the result falls short, with a "
+                  "measurable target. A shortfall is `P3` unless the section's own promise fails. Only a section with "
+                  "nothing that a user or another program meets may write `COMPETITOR: none, <why>`.",
 }
+# A lens whose verdict alone does not show that its question was answered: the line that shows it. Of 748 completion
+# reviews read on 2026-12-24, 172 named a competitor and 158 said that they had not compared.
+LENS_EVIDENCE = {"excellence": re.compile(
+    r"^[ \t]*[`*]*COMPETITOR:[`* \t]*(?!none[`*.,; \t]*$)[^`*\s]", re.M | re.I)}
 # The lenses a pass has only for a section with a surface (`lenses_for`), so the pass does not always have them and a
 # conditional entry may give them to it by path as well.
 SURFACE_GATED = {"round": ("design",)}
@@ -1010,12 +1129,11 @@ def declared_highest(review):
 
 def returned_review(entry):
     """A recorded round that is a review: a reviewer of another model family than the writer ran and replied with the
-    prompt's final `OVERALL: approve` or `OVERALL: needs-attention` line. An outage, a self-review (a reviewer of the
-    writer's own family, or of no known family) and a reply without that line are recorded rounds, not reviews. The
+    prompt's final `OVERALL: approve` or `OVERALL: needs-attention` line (or Codex reviewing Codex, see
+    `counts_as_review`). An outage, a self-review (a reviewer of the writer's own family, or of no known family) and a reply without that line are recorded rounds, not reviews. The
     todo kit's stamp uses this same predicate, so the schedule and the receipt count the same rounds."""
     lines = [x.strip() for x in (entry.get("review") or "").splitlines() if x.strip()]
-    return bool(entry.get("reviewer")) and entry.get("writer") in WRITER_FAMILY \
-        and FAMILY.get(entry.get("cli")) not in (None, WRITER_FAMILY[entry["writer"]]) \
+    return bool(entry.get("reviewer")) and counts_as_review(entry.get("writer"), entry.get("cli")) \
         and bool(lines) and lines[-1] in ("OVERALL: approve", "OVERALL: needs-attention")
 
 
@@ -1134,6 +1252,24 @@ THREAT_MODEL_RUBRIC = (
 )
 
 
+MECHANISM_FROM = 5  # returned reconciliations; 9 in 10 sections need 3 or fewer (431 sections, 2026-12-25)
+
+
+def mechanism_block(returned):
+    """The prompt section a long chain gets, or "" while it is short. On 2026-12-25 a section took 15 reconciliations
+    of a script that looked for a name in the project's own seven pages: each repair taught its HTML parser one more
+    trick, and no pass asked whether it needed a parser. Advice to both sides; no reply is refused over it."""
+    if returned < MECHANISM_FROM:
+        return ""
+    return (f"\n\n## Is it the mechanism? (asked by scripts/review-dispatch.py: {returned} reconciliations have returned)"
+            "\n\nWhen each repair closes what was named and the next pass finds its neighbour, the mechanism is the "
+            "fault, not the case. Before the gaps write one line, `MECHANISM: keep, <why>` or `MECHANISM: replace, <the "
+            "simplest design in which this whole class of gaps cannot exist, and what it may delete>`. Look at who "
+            "really produces the input and what the section is for: a scan of the project's own files needs no defence "
+            "against an attacker who cannot write them. Such a design keeps every result the section promises. Where the "
+            "section's text demands the mechanism itself, say that it needs `todo-graph.py replan`.\n")
+
+
 def severity_rubric(schedule=None):
     """The severity rubric appended to a pass: base `SEVERITY_RUBRIC`, plus `THREAT_MODEL_RUBRIC` when the pin
     enables `threat_model = true`."""
@@ -1172,9 +1308,11 @@ APPENDED_TO_EVERY_PASS = SEVERITY_RUBRIC + FINDING_LABEL
 
 def missing_lens_verdicts(lenses, review):
     """The scheduled lenses a reply gave no `LENS <name>: clean` or `LENS <name>: findings` line for, in schedule
-    order. Empty means every lens has its verdict."""
+    order, and those whose verdict stands without the line that shows its question was answered (`LENS_EVIDENCE`).
+    Empty means every lens has its verdict."""
     seen = {m[1] for m in (LENS_LINE.match(line.strip()) for line in (review or "").splitlines()) if m}
-    return [name for name in lenses if name not in seen]
+    return [name for name in lenses if name not in seen
+            or (name in LENS_EVIDENCE and not LENS_EVIDENCE[name].search(review or ""))]
 
 
 def main(argv=None):

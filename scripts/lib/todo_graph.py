@@ -829,6 +829,17 @@ def receipts_before_writer_model(root):
     return _frozen(root, "before_writer_model")
 
 
+def _report_as_frozen(root, report, text):
+    """The commit the older receipts were frozen from when a findings file still reads as it did there, else None: the
+    digest in LEGACY_RECEIPTS covers the receipt alone, so only the text of that commit vouches for the lines under it."""
+    rev = json.loads(read_text(Path(root) / receipts_folder(root) / LEGACY_RECEIPTS)).get("before_writer_model_rev")
+    if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{40}", rev):
+        return None
+    then = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{report}"], capture_output=True, timeout=30)
+    same = then.returncode == 0 and then.stdout.decode("utf-8", "replace").replace("\r\n", "\n") == text.replace("\r\n", "\n")
+    return rev if same else None
+
+
 LIVE_RECEIPT_FILE = re.compile(r"^d(\d{2})-t(\d{2})-s([1-9]\d*)\.json$")
 
 
@@ -909,9 +920,11 @@ def freeze_legacy(root, rev):
 
 def extract_writer_model_info(root, data, ref):
     """Single returned-pass extractor for both `stamp` and `receipt_data_ok`: checks every returned pass across all
-    findings files referenced by `data` carries a valid `writer_model` and agrees on one model, and returns
-    `(writer_model, reconciliations)` where `reconciliations` is the ordered 1-to-1 projection of returned
-    reconciliation passes."""
+    findings files referenced by `data` carries a valid `writer_model`, and returns what a receipt records of them:
+    `plan`, `completion` and `reviews` (in the receipt's order) hold each pass's own model, `reconciliations` is the
+    ordered 1-to-1 projection of returned reconciliation passes, and `writer_model` is the model of the latest
+    returned pass. The passes may name different models: the operator can move a section to another writer part way,
+    and each pass keeps the name of the one that wrote it."""
     dispatch = review_dispatch()
     reports = []
     if isinstance(data.get("plan"), dict) and isinstance(data["plan"].get("report"), str):
@@ -923,11 +936,10 @@ def extract_writer_model_info(root, data, ref):
         reports.append(data["completion"]["report"])
     seen_reports = list(dict.fromkeys(reports))
     require(bool(seen_reports), f"receipt names no findings file to read writer_model from: {ref}")
-    models = set()
+    own = {}  # (report, kind or round number) -> (run, model)
     reconciliations = []
     comp_report = data["completion"]["report"] if isinstance(data.get("completion"), dict) else None
     valid_fn = dispatch.valid_writer_model
-    counted = 0
     for report in seen_reports:
         path = report_ok(root, report, ref)
         found = dispatch.read_findings(path.read_bytes().decode("utf-8"))
@@ -936,23 +948,28 @@ def extract_writer_model_info(root, data, ref):
             for entry in found.get(key, []):
                 if not dispatch.returned_one_pass(entry, kind):
                     continue
-                counted += 1
                 wm = entry.get("writer_model")
                 require(valid_fn(wm), f"{report} {kind} pass lacks a valid Writer model: {ref}")
-                models.add(wm)
+                own[report, kind] = (entry["run"], wm)
                 if kind == "reconciliation" and (comp_report is None or report == comp_report):
                     reconciliations.append({"run": entry["run"], "candidate": entry["candidate"], "writer_model": wm})
         for entry in found.get("rounds", []):
             if not dispatch.returned_review(entry):
                 continue
-            counted += 1
             wm = entry.get("writer_model")
             require(valid_fn(wm), f"{report} round {entry.get('number')} lacks a valid Writer model: {ref}")
-            models.add(wm)
-    require(counted > 0, f"no returned passes found to determine writer_model: {ref}")
-    require(len(models) == 1,
-            f"counted passes name different writer models ({', '.join(sorted(models))}): {ref}")
-    return next(iter(models)), reconciliations
+            own[report, entry["number"]] = (entry["run"], wm)
+    plan = own.get((data["plan"]["report"], "plan"))
+    completion = own.get((data["completion"]["report"], "completion"))
+    reviews = [own.get((r["report"], r["round"])) for r in data["reviews"]]
+    # Only passes the receipt names, in the order the policy runs them, which settles two recorded in one second.
+    three_pass = (data.get("schedule") or {}).get("policy") == dispatch.THREE_PASS
+    ran = [own.get((r["report"], r["round"])) for r in sorted(data["reviews"], key=lambda r: r["round"])]
+    chain = [plan, *ran, completion] if three_pass else [plan, completion, *ran]
+    chain += [(r["run"], r["writer_model"]) for r in reconciliations]
+    require(None not in chain, f"the receipt names a pass that is not a review returned by another model family: {ref}")
+    return {"writer_model": max(reversed(chain), key=lambda p: p[0])[1], "plan": plan[1],
+            "completion": completion[1], "reviews": [r[1] for r in reviews], "reconciliations": reconciliations}
 
 
 def report_ok(root, raw_report, ref):
@@ -1005,9 +1022,10 @@ def capped_lines(dispatch, found, final):
     return out
 
 
-def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
+def _capped_implemented_shas(dispatch, item_body, ref_defs, root, several=False):
     """Extract the single resolving commit SHA cited by an assembled `- Implemented:` item body, using the same
-    visibility, cardinality, and exact-commit rules as `review-dispatch.py`'s `validate_implemented_item`."""
+    visibility, cardinality, and exact-commit rules as `review-dispatch.py`'s `validate_implemented_item`. With
+    `several`, every commit it cites, all of them resolving: an older line could name the commit it replaced as well."""
     masked = dispatch._mask_filed_hidden_spans(item_body, ref_defs=ref_defs, mask_parens=True)
     semi = masked.find(";")
     if semi != -1:
@@ -1018,7 +1036,7 @@ def _capped_implemented_shas(dispatch, item_body, ref_defs, root):
     shas, _commit_toks, bad_shas, _visible_outer = dispatch._extract_implemented_shas(
         pre_raw, ref_defs=ref_defs, seen={}, repo_root=root
     )
-    if bad_shas or len(shas) != 1:
+    if bad_shas or (len(shas) != 1 and not several):
         return []
     return shas
 
@@ -1055,24 +1073,34 @@ def completion_record(root, completion, ref, stamp_sha, commits=None):
     passed = [e for e in dispatch.read_findings(path.read_bytes().decode("utf-8"))["reconciliations"]
               if dispatch.returned_one_pass(e, "reconciliation")]
     final = passed[-1] if passed else entry
-    for earlier in passed[:-1]:
-        # One that ended complete on a changed promise settled nothing (`reconciliation_settles`), so a later one
-        # follows it; any other complete ends the chain.
+    for earlier, later in zip(passed, passed[1:]):
+        # One that ended complete on a changed promise settled nothing (`reconciliation_settles`), and one that ended
+        # complete before the work changed again never read that change (`work_changed`): a later one follows both.
+        # Any other complete ends the chain.
         require(ending(earlier) == "RECONCILIATION: gaps"
-                or not reconciliation_settles(root, ref, entry["candidate"], earlier["candidate"]),
+                or not reconciliation_settles(root, ref, entry["candidate"], earlier["candidate"])
+                or work_changed(root, earlier["candidate"], later["candidate"]),
                 f"only the last reconciliation in {report} may end RECONCILIATION: complete: {ref}")
     if verdict == "reconciled":
         require(bool(passed), f"completion verdict reconciled needs a returned ## Reconciliation review in {report}: {ref}")
-        require(last == "COMPLETION: gaps" and ending(final) == "RECONCILIATION: complete",
-                f"completion verdict reconciled needs a completion ending COMPLETION: gaps and a last reconciliation "
-                f"ending RECONCILIATION: complete, and {report} ends {ending(final)}: {ref}")
+        # A completion review that ended complete is reconciled when the work changed after it (`three_pass_ok` checks it).
+        require(ending(final) == "RECONCILIATION: complete",
+                f"completion verdict reconciled needs a last reconciliation ending RECONCILIATION: complete, and "
+                f"{report} ends {ending(final)}: {ref}")
     else:
         expected = "COMPLETION: complete" if verdict == "complete" else "COMPLETION: gaps"
-        require(last == expected, f"completion verdict {verdict} needs a review ending {expected}, and {report} ends "
+        # The work changed after a pass that ended complete, with no pass left to read the change.
+        spent = verdict == "capped" and ending(final).endswith(": complete") and work_changed(
+            root, final["candidate"], stamp_sha)
+        require(last == expected or spent or (bool(passed) and verdict != "complete"),
+                                  f"completion verdict {verdict} needs a review ending {expected}, and {report} ends "
                                   f"{last}: {ref}")
         # A last pass that ended complete on a changed promise settled nothing, so a capped section may follow it.
+        require(verdict != "complete" or not passed,
+                f"{report} holds a reconciliation after its completion review, so the verdict is not complete: {ref}")
         require(not passed or ending(final) == "RECONCILIATION: gaps" or (
-            verdict == "capped" and not reconciliation_settles(root, ref, entry["candidate"], final["candidate"])),
+            spent or (verdict == "capped"
+                      and not reconciliation_settles(root, ref, entry["candidate"], final["candidate"]))),
                 f"{report} holds a reconciliation ending RECONCILIATION: complete, so the verdict is reconciled, not "
                 f"{verdict}: {ref}")
     notes = final["notes"]
@@ -1103,8 +1131,7 @@ def completion_record(root, completion, ref, stamp_sha, commits=None):
 
 def _other_family(dispatch, entry):
     """A review returned by a reviewer of another model family than the writer: not an outage, not a self-review."""
-    return bool(entry["reviewer"]) and entry["writer"] in dispatch.WRITER_FAMILY \
-        and dispatch.FAMILY.get(entry["cli"]) not in (None, dispatch.WRITER_FAMILY[entry["writer"]])
+    return bool(entry["reviewer"]) and dispatch.review_pin.counts_as_review(entry["writer"], entry["cli"])
 
 
 def section_text(text, number):
@@ -1121,14 +1148,15 @@ def build_start(root, path, body, ref):
     holds its whole `> **Started:**` line and every active kept-chain reference from `replan` (another section's
     identical or longer Started line does not count, and two replans within one UTC minute resolve to the commit that
     first introduced the newer chain reference), or, for a section that never recorded one, the first commit naming the
-    section outside todo/ and docs/."""
+    section outside todo/ and docs/. The whole history is read: a merge that kept one side (`-s ours`, beside the
+    rebased copies of the reviewed commits) would otherwise hide the commits the reviews name."""
     started = STARTED.search(body or "")
     first = None
     if started:
         line = started[0].rstrip("\r")
         chains = set(REPLANNED.findall(body or ""))
         number = ref.rsplit("§", 1)[1]
-        out = _git(root, "log", "--reverse", "--format=%H", "--", path)
+        out = _git(root, "log", "--full-history", "--reverse", "--format=%H", "--", path)
         for sha in out.stdout.decode("utf-8", "replace").split() if out.returncode == 0 else []:
             shown = _git(root, "show", f"{sha}:{path}", timeout=30)
             section = section_text(shown.stdout.decode("utf-8", "replace"), number) if shown.returncode == 0 else None
@@ -1137,7 +1165,7 @@ def build_start(root, path, body, ref):
                 break
     else:
         # The whole reference, so `D01 T02 §2` does not match a commit that names only §22 or §23.
-        out = _git(root, "log", "--reverse", "--format=%H", "-E", f"--grep={ref}([^0-9]|$)", "--", ".",
+        out = _git(root, "log", "--full-history", "--reverse", "--format=%H", "-E", f"--grep={ref}([^0-9]|$)", "--", ".",
                    ":(exclude)todo", ":(exclude)docs")
         listed = out.stdout.decode("utf-8", "replace").split() if out.returncode == 0 else []
         first = listed[0] if listed else None
@@ -1192,13 +1220,13 @@ def plan_record(root, report, ref, commits=None, start=None):
         if ancestor.returncode != 0 and not kept_chain_files(root, ref):
             # Allow plan-only refinement commits between `start` and `candidate` (such as revising the section after
             # an incomplete plan-review attempt) when every changed file in `start..candidate` is inside `todo/` or
-            # the section's own findings file, with zero code or test files touched.
+            # the receipts folder (findings and receipts, another section's too), with zero code or test files touched.
             fwd = _git(root, "merge-base", "--is-ancestor", start, candidate, timeout=30)
             if fwd.returncode == 0:
-                diff = _git(root, "diff", "--name-only", f"{start}..{candidate}", timeout=30)
+                diff = _git(root, "diff", "--no-renames", "--name-only", f"{start}..{candidate}", timeout=30)
                 changed = [ln.strip() for ln in diff.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
                 plan_only = diff.returncode == 0 and bool(changed) and all(
-                    f == expected or f.startswith("todo/") for f in changed
+                    f.startswith(("todo/", f"{receipts_folder(root)}/")) for f in changed
                 )
         require(ancestor.returncode == 0 or plan_only,
                 f"the plan review's candidate {candidate} is not the commit the build began "
@@ -1222,6 +1250,20 @@ def committed_pin(root, sha, ref):
         raise Refused(f"the reviewer pin at {sha} does not load: {exc}: {ref}") from None
     require("schedule" in pin, f"the reviewer pin at {sha} has no [schedule] to check the reviews against: {ref}")
     return pin
+
+
+def stood_in(entry, routed, writer, pin, root, sha, ref):
+    """Whether the pin's [fallback] reviewed this pass because the routed reviewer returned none: the findings name both.
+    A section that began before its pin had one is held to the pin at the stamped commit."""
+    dispatch = review_dispatch()
+    fallback_for = getattr(dispatch.review_pin, "fallback_for", None)
+    if fallback_for is None or routed not in [s["reviewer"] for s in entry["skipped"]]:
+        return False
+    if "fallback" not in pin:
+        pin = {**pin, "fallback": committed_pin(root, sha, ref).get("fallback")}
+    stand_in = fallback_for(pin, writer)
+    return stand_in is not None and (entry["reviewer"], entry["cli"], entry["model"]) == \
+        (dispatch.review_pin.FALLBACK, stand_in["cli"], stand_in["model"])
 
 
 def pin_schedule(root, sha, ref):
@@ -1435,7 +1477,7 @@ def _verify_candidate_contract(root, sha, rel, number, ref, working_text):
     cur = _stamp_contract_text(work_sec, expected_receipt=expected_receipt)
     seen_revoked = set()
     while True:
-        if cur == cand_norm:
+        if cur == _answered_needs(root, sha, cand_norm, cur):
             return
         um = _STAMP_UNSTAMPED_TAIL.search(cur)
         if not um:
@@ -1473,12 +1515,60 @@ def section_contract(root, sha, ref):
     return re.sub(r"\n{3,}", "\n\n", body).rstrip()
 
 
+_NEEDS_LINE = re.compile(r"^\*\*Needs:\*\*[ \t]*(.+?)[ \t]*$", re.M)
+
+
+def _waiting_at(root, sha):
+    """The waiting Needs of the plan at a commit, as far as they still wait on a person today: a host Need that a later
+    commit files under `waiting` was still a host Need when the section was reviewed."""
+    shown = _git(root, "show", f"{sha}:{PLAN_CONFIG}")
+    try:
+        data = json.loads(shown.stdout) if shown.returncode == 0 else {}
+        return frozenset(data.get("waiting", WAITING)) & plan_config(root)["waiting"]
+    except (ValueError, AttributeError, TypeError):
+        return frozenset()
+
+
+def _answered_needs(root, sha, before, after):
+    """`before`, the section at commit `sha`, with the Needs line of `after` when the lines differ only in waiting Needs that are gone: a person
+    answered them (gave the screen, made the choice) after the review, which changes nothing that was promised. A host
+    Need that is gone, and any Need added or changed, stays a difference."""
+    then, now = _NEEDS_LINE.search(before), _NEEDS_LINE.search(after)
+    if then is None or now is None:
+        return before
+    named, left = ([n.strip() for n in line[1].split(",") if n.strip() != "none"] for line in (then, now))
+    gone = set(named) - set(left)
+    if not gone or not gone <= _waiting_at(root, sha) or [n for n in named if n not in gone] != left:
+        return before
+    return before[:then.start()] + now[0] + before[then.end():]
+
+
+def contract_kept(root, ref, before, after):
+    """Whether the section promises at commit `after` what it promised at `before` (`section_contract`), waiting Needs
+    answered in between aside (`_answered_needs`)."""
+    promised, current = section_contract(root, before, ref), section_contract(root, after, ref)
+    return _answered_needs(root, before, promised, current) == current
+
+
+def work_changed(root, before, after):
+    """Whether `after` descends from `before` and differs from it in a file outside todo/ and the receipts folder. A pass
+    that ended complete on `before` never read that change, such as the repair of a red build, so another
+    reconciliation follows it, counted like any other. One rule for the dispatcher and `stamp`: without it such a
+    section could be neither reviewed again nor stamped (Impossible Fonts D02 T02 §2, 2026-12-19)."""
+    if before == after or not is_ancestor(root, before, after):
+        return False
+    diff = _git(root, "diff", "--no-renames", "--name-only", "-z", before, after, timeout=30)
+    require(diff.returncode == 0, f"git cannot compare {before} with {after}")
+    records = ("todo/", f"{receipts_folder(root)}/")
+    return any(name and not name.startswith(records) for name in diff.stdout.decode("utf-8", "replace").split("\0"))
+
+
 def reconciliation_settles(root, ref, failed_candidate, candidate):
     """Whether a reconciliation that ended complete settles the section's chain: only when its candidate holds the
     promise the failed completion reviewed (`section_contract`). One that ended complete on a changed promise cannot
     be stamped, so it settles nothing: the dispatcher takes another reconciliation after it, and `three_pass_ok`
     reads the chain the same way. One rule for both (D01 T02 §11, after D07 T02 §1 could not stamp, 2026-11-17)."""
-    return section_contract(root, candidate, ref) == section_contract(root, failed_candidate, ref)
+    return contract_kept(root, ref, failed_candidate, candidate)
 
 
 def section_cap(root, schedule, sha):
@@ -1743,10 +1833,13 @@ def _diff_changed_lines(root, base_sha, tip_sha, ref):
     return changed
 
 
-def filed_findings_ok(root, data, ref):
+def filed_findings_ok(root, data, ref, *, verdict=None):
     """Enforce on new stamps (`stamp()`) that every writer-authored `- Filed:` line carries a non-empty plain-text
     `because <out-of-scope reason>` and that no filed `P1` or `P2` finding cites a `file:line` modified by the
-    section's own candidate diff (`plan_candidate..pass_candidate`)."""
+    section's own candidate diff (`plan_candidate..pass_candidate`).  When the verdict is ``capped``, skip the
+    in-scope check: the reconciliation chain exhausted its cap and the contract is frozen at the completion's text,
+    so every finding that cites the section's own file is structurally in-scope and cannot be fixed without breaking
+    the contract."""
     dispatch = review_dispatch()
     report_rel = (data.get("completion") or {}).get("report") or (data.get("plan") or {}).get("report")
     if not report_rel:
@@ -1825,6 +1918,8 @@ def filed_findings_ok(root, data, ref):
                             f"ambiguous unlabeled '- Filed:' line under {pass_kind} with multiple open findings "
                             f"(including P1/P2); identify the finding with '(gap N, <what>) because <out-of-scope reason>': "
                             f"{line.strip()!r}: {ref}")
+            if verdict == "capped":
+                continue
             for item in bound:
                 sev = item.get("severity")
                 if sev not in ("P1", "P2"):
@@ -1939,6 +2034,7 @@ def three_pass_ok(root, data, ref, found, stamping=False):
     redesign_fn = getattr(dispatch, "redesign_needed", None)
     terminal_fn = getattr(dispatch, "terminal_recurrence", None)
     before_strict = root is not None and receipts_before_strict_redesign(root).get(ref) == receipt_digest(data)
+    from_before = not stamping and receipts_before_writer_model(root).get(ref) == receipt_digest(data)
     supports_reject = False
     if redesign_fn is not None:
         import inspect
@@ -1954,8 +2050,9 @@ def three_pass_ok(root, data, ref, found, stamping=False):
         # promise settled nothing; it is held to neither the gaps rule nor the blocking levels, since it could not
         # be stamped until the promised text was restored.
         below_i = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst[i])
-        unsettled = i > 0 and (not ended_gaps(tail[i]) or below_i) and not reconciliation_settles(
-            root, ref, completion["candidate"], tail[i]["candidate"])
+        unsettled = (i > 0 and (not ended_gaps(tail[i]) or below_i) and not reconciliation_settles(
+            root, ref, completion["candidate"], tail[i]["candidate"])) or (
+            not ended_gaps(tail[i]) and work_changed(root, tail[i]["candidate"], tail[i + 1]["candidate"]))
         require(ended_gaps(tail[i]) or unsettled,
                 f"a reconciliation follows a pass that returned gaps, not one that was complete: {ref}")
         require(unsettled or "blocking" not in schedule or dispatch.review_pin.blocks(schedule, worst[i]),
@@ -1990,7 +2087,7 @@ def three_pass_ok(root, data, ref, found, stamping=False):
         require(routed is not None, f"the {name} names writer {writer!r}, which the section's pin does not route: {ref}")
         want = (routed, pin["reviewers"][routed]["cli"], pin["reviewers"][routed]["model"])
         got = (entry["reviewer"], entry["cli"], entry["model"])
-        require(got == want, f"the {name} was reviewed by {got[0]} ({got[2]} via {got[1]}), not the reviewer "
+        require(got == want or stood_in(entry, routed, writer, pin, root, sha, ref), f"the {name} was reviewed by {got[0]} ({got[2]} via {got[1]}), not the reviewer "
                              f"{want[0]} ({want[2]} via {want[1]}) the section's pin routes {writer!r} to: {ref}")
     worst = dispatch.review_pin.declared_highest(chain[-1][1]["review"])
     below = "blocking" in schedule and not dispatch.review_pin.blocks(schedule, worst)
@@ -2017,8 +2114,9 @@ def three_pass_ok(root, data, ref, found, stamping=False):
         require(stopped, f"completion verdict capped needs the section's {cap} review passes spent (pass_cap) or a "
                          f"stall cap reached, not {3 + len(passed)} passes: {ref}")
         # A last pass on a changed promise cannot be filed on, whatever it found: the restored commit stamps capped.
-        kept = section_contract(root, tail[-1]["candidate"], ref) == section_contract(root, completion["candidate"], ref)
-        require(not below or not kept, f"the last pass's worst finding ({worst}) is below the pin's blocking levels, so the "
+        kept = contract_kept(root, ref, completion["candidate"], tail[-1]["candidate"])
+        repaired = not ended_gaps(tail[-1]) and work_changed(root, tail[-1]["candidate"], sha)
+        require(not below or not kept or repaired, f"the last pass's worst finding ({worst}) is below the pin's blocking levels, so the "
                            f"verdict is filed, not capped: {ref}")
     # Below the blocking levels a pass takes no further pass and ships with its findings fixed or filed (the pin's
     # "findings fixed or filed as tracked work"): filed when any is filed, completed when every one was fixed after it.
@@ -2042,13 +2140,20 @@ def three_pass_ok(root, data, ref, found, stamping=False):
         raw_text = (Path(root) / data["completion"]["report"]).read_bytes().decode("utf-8")
         doc_ref_defs = dispatch._collect_ref_defs(raw_text.splitlines())
         fixes, notes = [], []
+        # Before these rules a stamp named the reviewed commit itself, its fix came after it, and a fix line could name
+        # the commit it replaced as well. An older receipt that is unchanged since is held to what was asked then.
+        frozen = from_before and _report_as_frozen(root, data["completion"]["report"], raw_text)
+        end = frozen if frozen and sha == last else sha
         for nonblank, raw in dispatch._writer_tails_after(found, chain[-1][1]):
             lines = nonblank if raw is None else raw
             notes += [line for line in nonblank if FILED.match(line) or IMPLEMENTED.match(line)]
             for _first, body in dispatch._iter_implemented_items(lines):
                 shas = _capped_implemented_shas(dispatch, body, doc_ref_defs, root)
+                if not shas and frozen:
+                    shas = [full for full in _capped_implemented_shas(dispatch, body, doc_ref_defs, root, several=True)
+                            if full != last and is_ancestor(root, last, full) and is_ancestor(root, full, end)]
                 require(bool(shas) and all(
-                    full != last and is_ancestor(root, last, full) and is_ancestor(root, full, sha)
+                    full != last and is_ancestor(root, last, full) and is_ancestor(root, full, end)
                     for full in shas
                 ), f"the {verdict} section's fix ({_first!r}) is not a commit after the last reviewed one and at or "
                    f"before the stamped one: {ref}")
@@ -2071,23 +2176,47 @@ def three_pass_ok(root, data, ref, found, stamping=False):
             silent = [n for n in owed if not any(re.search(rf"\b(?:gap|finding) {n}\b", line, re.I) for line in notes)]
             require(not silent, f"completion verdict completed needs each finding of the last returned review named "
                                 f"as 'gap <N>' on an '- Implemented:' line (missing: {', '.join(silent)}): {ref}")
-            require(sha in fixes, f"completion verdict completed stamps the newest fix's commit, not {sha}: {ref}")
-            require(section_contract(root, sha, ref) == section_contract(root, last, ref),
+            require(sha in fixes or end != sha, f"completion verdict completed stamps the newest fix's commit, not {sha}: {ref}")
+            require(contract_kept(root, ref, last, sha),
                     f"the section's contract changed after the last review: {ref} (restore the reviewed text)")
     require(last == sha or (verdict in ("capped", "completed") and is_ancestor(root, last, sha)),
             f"the last review ({chain[-1][0]}) reviewed {chain[-1][1]['candidate']}, not the stamped commit {sha}: {ref}")
     # The promise the stamp holds is the stamped candidate's: it must be the one the failed completion reviewed. A
     # reconciliation whose candidate changed it returns gaps for that and a later one may restore it, so the
     # candidates in between are not held to it (D02 T02 §5, 2026-11-12).
-    promised = section_contract(root, completion["candidate"], ref)
-    require((not passed and verdict not in ("capped", "completed")) or section_contract(root, sha, ref) == promised,
+    require((not passed and verdict not in ("capped", "completed")) or contract_kept(root, ref, completion["candidate"], sha),
             f"the section's contract changed between the failed completion and its reconciliation: {ref} (restore "
             f"the promised text, writing any correction as a dated ' **Corrected YYYY-MM-DD:** ...' note at the end "
             f"of the line it corrects, commit, and run another reconciliation, which the dispatcher then takes)")
 
 
+def governing_same_family(root, data, stamp_sha):
+    """The `same_family` opt-in of the pin that governs a receipt's reviews: the pin committed at its `schedule_sha`
+    (the stamped commit for a receipt without one). A pin that is missing or does not load opts nothing in."""
+    sha = data.get("schedule_sha") if isinstance(data.get("schedule_sha"), str) else stamp_sha
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{7,64}", sha):
+        return ()
+    shown = _git(root, "show", f"{sha}:{PIN}")
+    if shown.returncode != 0:
+        return ()
+    dispatch = review_dispatch()
+    try:
+        return tuple(dispatch.load_pin(PIN, data=shown.stdout).get("same_family", ()))
+    except dispatch.Refused:
+        return ()
+
+
 def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=None, surface=None, stamping=False):
-    """building: stamp's first pass over its arguments, before it adds rounds_spent and round_cap."""
+    """building: stamp's first pass over its arguments, before it adds rounds_spent and round_cap. With a `root`, every
+    family check runs under the governing pin's `same_family` (`governing_same_family`), so a Codex self-review counts
+    exactly when the pin the section ran under opted in, whatever the working tree's pin says now."""
+    if root is None or not isinstance(data, dict):
+        return _receipt_data_ok(data, ref, stamp_sha, root, building, commits, surface, stamping)
+    with review_dispatch().review_pin.governed_by(governing_same_family(root, data, stamp_sha)):
+        return _receipt_data_ok(data, ref, stamp_sha, root, building, commits, surface, stamping)
+
+
+def _receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=None, surface=None, stamping=False):
     require(isinstance(data, dict), f"receipt is not an object: {ref}")
     require(data.get("ref") == ref and data.get("implementation_sha") == stamp_sha,
             f"receipt does not match its stamp: {ref}")
@@ -2150,8 +2279,7 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
                 for r in claimed:
                     e = reviewed.get(r["round"])
                     last = ([x.strip() for x in e["review"].splitlines() if x.strip()] or [""])[-1] if e else ""
-                    require(e is not None and e["writer"] in dispatch.WRITER_FAMILY
-                            and dispatch.FAMILY.get(e["cli"]) not in (None, dispatch.WRITER_FAMILY[e["writer"]])
+                    require(e is not None and dispatch.review_pin.counts_as_review(e["writer"], e["cli"])
                             and last == ("OVERALL: approve" if r["verdict"] == "clean" else "OVERALL: needs-attention"),
                             f"round {r['round']} is not a review returned by another model family with a verdict "
                             f"matching {r['verdict']} (clean needs OVERALL: approve, any other needs-attention) in "
@@ -2239,17 +2367,14 @@ def receipt_data_ok(data, ref, stamp_sha, root=None, building=False, commits=Non
             schedule_ok(root, data, ref, surface, stamping=stamping)
             before_wm = receipts_before_writer_model(root).get(ref) == receipt_digest(data)
             if not before_wm:
-                expected_wm, expected_recons = extract_writer_model_info(root, data, ref)
-                require(data.get("writer_model") == expected_wm,
-                        f"receipt writer_model {data.get('writer_model')!r} does not match findings "
-                        f"{expected_wm!r}: {ref}")
-                require(data["plan"].get("writer_model") == expected_wm,
-                        f"receipt plan.writer_model does not match findings {expected_wm!r}: {ref}")
-                require(data["completion"].get("writer_model") == expected_wm,
-                        f"receipt completion.writer_model does not match findings {expected_wm!r}: {ref}")
-                require(all(r.get("writer_model") == expected_wm for r in rounds),
-                        f"receipt reviews[*].writer_model does not match findings {expected_wm!r}: {ref}")
-                require(data.get("reconciliations") == expected_recons,
+                expected = extract_writer_model_info(root, data, ref)
+                held = {"writer_model": data.get("writer_model"), "plan.writer_model": data["plan"].get("writer_model"),
+                        "completion.writer_model": data["completion"].get("writer_model"),
+                        "reviews[*].writer_model": [r.get("writer_model") for r in rounds]}
+                for name, value in held.items():
+                    want = expected[re.split(r"[.\[]", name)[0]]
+                    require(value == want, f"receipt {name} {value!r} does not match findings {want!r}: {ref}")
+                require(data.get("reconciliations") == expected["reconciliations"],
                         f"receipt reconciliations do not match returned reconciliations in findings: {ref}")
     elif not building:
         frozen = root is not None and (legacy_receipts(root).get(ref) == receipt_digest(data)
@@ -3998,10 +4123,7 @@ def _replan_cap_message(root, ref, findings_rel, schedule, found, chains_count, 
         holds = dispatch.review_pin.blocks(schedule, worst) if worst is not None else "blocking" in schedule
         if (ended_complete or below) and len(tail) > 1 and tail[-1].get("candidate") and completions[-1].get("candidate"):
             try:
-                kept = (
-                    section_contract(root, tail[-1]["candidate"], ref)
-                    == section_contract(root, completions[-1]["candidate"], ref)
-                )
+                kept = contract_kept(root, ref, completions[-1]["candidate"], tail[-1]["candidate"])
             except Refused as exc:
                 raise Refused(
                     f"{ref} has already spent its replan_cap of {rcap} ({chains_count} kept chain(s)); "
@@ -4515,15 +4637,15 @@ def stamp(root, ref, sha, reviews, checks, date, sync_plan=False, cap_outcome=No
                                        if dispatch.returned_one_pass(e, "reconciliation"))
         data["pass_cap"] = section_cap(root, data["schedule"], sha)[0] if data["completion"]["verdict"] == "capped" \
             else dispatch.review_pin.pass_cap(data["schedule"])
-    wm, recons = extract_writer_model_info(root, data, ref)
-    data["writer_model"] = wm
-    data["plan"]["writer_model"] = wm
-    data["completion"]["writer_model"] = wm
-    for r in data["reviews"]:
+    written = extract_writer_model_info(root, data, ref)
+    data["writer_model"] = written["writer_model"]
+    data["plan"]["writer_model"] = written["plan"]
+    data["completion"]["writer_model"] = written["completion"]
+    for r, wm in zip(data["reviews"], written["reviews"]):
         r["writer_model"] = wm
-    data["reconciliations"] = recons
+    data["reconciliations"] = written["reconciliations"]
     receipt_data_ok(data, ref, sha, root=root, surface=field(row.body, "Surface") == "yes", stamping=True)
-    filed_findings_ok(root, data, ref)
+    filed_findings_ok(root, data, ref, verdict=(data.get("completion") or {}).get("verdict"))
     implemented_evidence_ok(root, data, ref)
     _verify_candidate_contract(root, sha, row.path, row.number, ref, read_text(root / row.path))
     receipt_path = root / receipt
@@ -4802,7 +4924,10 @@ def _write_withdrawal(root, ref, action, edit):
             require(ref in rows, "unresolved section: " + ref)
             row = rows[ref]
             original_bytes = path.read_bytes()
+            crlf = b"\r\n" in original_bytes
             text = edit(row, read_text(path), rows)
+            if crlf:
+                text = text.replace("\n", "\r\n")
             plan_path = root / plan_file(root)
             original_plan_bytes = plan_path.read_bytes() if plan_path.is_file() else None
             try:
